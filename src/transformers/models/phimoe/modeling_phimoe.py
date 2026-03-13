@@ -29,10 +29,14 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation, use_kernel_func_from_hub, use_kernelized_func
-from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
-from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
+from ...integrations import (use_experts_implementation,
+                             use_kernel_func_from_hub, use_kernelized_func)
+from ...masking_utils import (create_causal_mask,
+                              create_sliding_window_causal_mask)
+from ...modeling_layers import (GenericForSequenceClassification,
+                                GradientCheckpointingLayer)
+from ...modeling_outputs import (MoeCausalLMOutputWithPast,
+                                 MoeModelOutputWithPast)
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -81,13 +85,22 @@ class PhimoeRotaryEmbedding(nn.Module):
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
         base = config.rope_parameters["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        dim = (
+            getattr(config, "head_dim", None)
+            or config.hidden_size // config.num_attention_heads
+        )
 
         attention_factor = 1.0  # Unused in this type of RoPE
 
         # Compute the inverse frequencies
         inv_freq = 1.0 / (
-            base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim)
+            base
+            ** (
+                torch.arange(0, dim, 2, dtype=torch.int64).to(
+                    device=device, dtype=torch.float
+                )
+                / dim
+            )
         )
         return inv_freq, attention_factor
 
@@ -104,17 +117,29 @@ class PhimoeRotaryEmbedding(nn.Module):
         if self.config.rope_parameters["rope_type"] != "default" and seq_len:
             mscale = (
                 self.config.rope_parameters["long_mscale"]
-                if seq_len > self.config.rope_parameters["original_max_position_embeddings"]
+                if seq_len
+                > self.config.rope_parameters["original_max_position_embeddings"]
                 else self.config.rope_parameters["short_mscale"]
             )
         inv_freq, attention_scaling = self.rope_init_fn(self.config, x.device, seq_len)
         mscale = attention_scaling if mscale is None else mscale
-        inv_freq_expanded = inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
+        inv_freq_expanded = (
+            inv_freq[None, :, None]
+            .float()
+            .expand(position_ids.shape[0], -1, 1)
+            .to(x.device)
+        )
         position_ids_expanded = position_ids[:, None, :].float()
 
-        device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
+        device_type = (
+            x.device.type
+            if isinstance(x.device.type, str) and x.device.type != "mps"
+            else "cpu"
+        )
         with maybe_autocast(device_type=device_type, enabled=False):  # Force float32
-            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
+            freqs = (
+                inv_freq_expanded.float() @ position_ids_expanded.float()
+            ).transpose(1, 2)
             emb = torch.cat((freqs, freqs), dim=-1)
             cos = emb.cos() * mscale
             sin = emb.sin() * mscale
@@ -162,7 +187,9 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+    hidden_states = hidden_states[:, :, None, :, :].expand(
+        batch, num_key_value_heads, n_rep, slen, head_dim
+    )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
@@ -183,8 +210,12 @@ def eager_attention_forward(
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
+        query.dtype
+    )
+    attn_weights = nn.functional.dropout(
+        attn_weights, p=dropout, training=module.training
+    )
     attn_output = torch.matmul(attn_weights, value_states)
     attn_output = attn_output.transpose(1, 2).contiguous()
 
@@ -199,23 +230,35 @@ class PhimoeAttention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
-        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
+        self.head_dim = getattr(
+            config, "head_dim", config.hidden_size // config.num_attention_heads
+        )
+        self.num_key_value_groups = (
+            config.num_attention_heads // config.num_key_value_heads
+        )
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
 
         self.q_proj = nn.Linear(
-            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_attention_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.k_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_key_value_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.v_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_key_value_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+            config.num_attention_heads * self.head_dim,
+            config.hidden_size,
+            bias=config.attention_bias,
         )
 
     def forward(
@@ -234,10 +277,14 @@ class PhimoeAttention(nn.Module):
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        query_states, key_states = apply_rotary_pos_emb(
+            query_states, key_states, cos, sin
+        )
 
         if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+            key_states, value_states = past_key_values.update(
+                key_states, value_states, self.layer_idx
+            )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -321,7 +368,6 @@ class PhimoeMultiplier(torch.autograd.Function):
         )
 
 
-@use_experts_implementation
 class PhimoeExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
 
@@ -330,8 +376,12 @@ class PhimoeExperts(nn.Module):
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
         self.intermediate_dim = config.intermediate_size
-        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
-        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.gate_up_proj = nn.Parameter(
+            torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim)
+        )
+        self.down_proj = nn.Parameter(
+            torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim)
+        )
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(
@@ -341,24 +391,87 @@ class PhimoeExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         final_hidden_states = torch.zeros_like(hidden_states)
+        device = hidden_states.device
+        dtype = hidden_states.dtype
+
+        keys = []
+        top_k = top_k_weights.shape[-1]
+        # generate key for each expert -> K [token_num, expert_num, output_dim]
+
+        for expert_idx in range(self.num_experts):
+            current_hidden_states = torch.matmul(
+                hidden_states, self.down_proj[expert_idx]
+            )
+
+            # Rademacher projection
+            random_matrix = torch.randint(
+                0,
+                2,
+                (hidden_states.shape[-1], current_hidden_states.shape[-1]),
+                device=device,
+            ).to(dtype)
+            random_matrix = (2 * random_matrix - 1) / np.sqrt(hidden_states.shape[-1])
+
+            projected = torch.matmul(current_hidden_states, random_matrix.T)
+
+            keys.append(projected.unsqueeze(1))
+
+        keys_value = torch.cat(keys, dim=1)
+        query_value = hidden_states.unsqueeze(1)
+
+        # Q * K
+        Q_K_rank = torch.matmul(
+            query_value, keys_value.transpose(-2, -1)
+        )  # [token, 1, expert_num(expert_value)]
+        Q_K_value = query_value * keys_value  # [token, expert_num, hidden_size]
+        topk_weights, topk_indices = torch.topk(Q_K_rank, k=top_k, dim=-1)  # rank
+        topk_indices = topk_indices.squeeze(
+            1
+        )  # [token_num, top_k(selected_expert_index)]
+        top_k_weights = F.softmax(topk_weights, dim=-1).squeeze(1)
+        expanded_indices = topk_indices.unsqueeze(-1).expand(-1, -1, Q_K_value.size(-1))
+
+        selected_Q_K_value = torch.gather(Q_K_value, dim=1, index=expanded_indices)
+
+        weights_expanded = top_k_weights.unsqueeze(-1)  # [token_num, top_k, 1]
+        weighted_sum = (selected_Q_K_value * weights_expanded).sum(
+            dim=1
+        )  # [token_num, hidden_siz
+
         with torch.no_grad():
-            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts)
-            expert_mask = expert_mask.permute(2, 1, 0)
+            expert_mask = torch.nn.functional.one_hot(
+                topk_indices, num_classes=self.num_experts
+            )  # [token_num, top_k(selected_expert_index), total_expert_num]
+            expert_mask = expert_mask.permute(
+                2, 1, 0
+            )  # [total_expert_num, top_k, token_num] (expert_mask[i]: bit=1--token hit expert_i)
             expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
 
         for expert_idx in expert_hit:
             expert_idx = expert_idx[0]
             if expert_idx == self.num_experts:
                 continue
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current_state = hidden_states[token_idx]
-            gate, up = nn.functional.linear(current_state, self.gate_up_proj[expert_idx]).chunk(2, dim=-1)
-            current_hidden_states = self.act_fn(gate) * up
-            current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
-            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
-            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
 
-        return final_hidden_states
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states[
+                token_idx
+            ]  # if token_idx.shape = 4, which means 4 tokens go through this expert, current_state.shape =[4, hidden]
+            gate, up = nn.functional.linear(
+                current_state, self.gate_up_proj[expert_idx]
+            ).chunk(2, dim=-1)
+            current_hidden_states = self.act_fn(gate) * up
+            current_hidden_states = nn.functional.linear(
+                current_hidden_states, self.down_proj[expert_idx]
+            )  # [4, hidden]
+            current_hidden_states = (
+                current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            )
+
+            final_hidden_states.index_add_(
+                0, token_idx, current_hidden_states.to(final_hidden_states.dtype)
+            )
+        QKV = final_hidden_states * weighted_sum
+        return QKV  # qk * v
 
 
 def sparsemixer(scores, jitter_eps, training, top_k=2):
@@ -383,7 +496,9 @@ def sparsemixer(scores, jitter_eps, training, top_k=2):
         # Compute mask for sparsity
         mask_logits_threshold, max_ind = scores.max(dim=-1, keepdim=True)
         factor = scores.abs().clamp(min=mask_logits_threshold)
-        mask_logits_threshold = ((mask_logits_threshold - scores) / factor) > (2 * jitter_eps)
+        mask_logits_threshold = ((mask_logits_threshold - scores) / factor) > (
+            2 * jitter_eps
+        )
 
     # Apply mask
     masked_gates = scores.masked_fill(mask_logits_threshold, float("-inf"))
@@ -391,7 +506,11 @@ def sparsemixer(scores, jitter_eps, training, top_k=2):
         selected_experts = (
             (
                 masked_gates
-                - torch.empty_like(masked_gates, memory_format=torch.legacy_contiguous_format).exponential_().log()
+                - torch.empty_like(
+                    masked_gates, memory_format=torch.legacy_contiguous_format
+                )
+                .exponential_()
+                .log()
             )
             .max(dim=-1)[1]
             .unsqueeze(-1)
@@ -411,7 +530,9 @@ def sparsemixer(scores, jitter_eps, training, top_k=2):
             torch.rand_like(max_scores) > 0.75,  # Heun's third-order method
         )
         # 1 -> 1.0 & 0 -> 1./3: lambda x: (x + 0.5) / 1.5
-        mask_for_one = torch.add(0.3333, mask_for_one, alpha=0.6667).type_as(masked_gates)
+        mask_for_one = torch.add(0.3333, mask_for_one, alpha=0.6667).type_as(
+            masked_gates
+        )
 
         multiplier = PhimoeMultiplier.apply(
             scores,
@@ -434,7 +555,9 @@ def sparsemixer(scores, jitter_eps, training, top_k=2):
         # Compute mask for sparsity
         mask_logits_threshold, max_ind = masked_scores.max(dim=-1, keepdim=True)
         factor = scores.abs().clamp(min=mask_logits_threshold)
-        mask_logits_threshold = ((mask_logits_threshold - scores) / factor) > (2 * jitter_eps)
+        mask_logits_threshold = ((mask_logits_threshold - scores) / factor) > (
+            2 * jitter_eps
+        )
 
     # Apply mask
     masked_gates_top2 = masked_scores.masked_fill(mask_logits_threshold, float("-inf"))
@@ -442,7 +565,9 @@ def sparsemixer(scores, jitter_eps, training, top_k=2):
         selected_experts_top2 = (
             (
                 masked_gates_top2
-                - torch.empty_like(masked_gates_top2, memory_format=torch.legacy_contiguous_format)
+                - torch.empty_like(
+                    masked_gates_top2, memory_format=torch.legacy_contiguous_format
+                )
                 .exponential_()
                 .log()
             )
@@ -463,7 +588,9 @@ def sparsemixer(scores, jitter_eps, training, top_k=2):
             torch.rand_like(max_scores).uniform_() > 0.75,  # Heun's third-order method
         )
         # 1 -> 1.0 & 0 -> 1./3: lambda x: (x + 0.5) / 1.5
-        mask_for_one_top2 = torch.add(0.3333, mask_for_one_top2, alpha=0.6667).type_as(masked_gates_top2)
+        mask_for_one_top2 = torch.add(0.3333, mask_for_one_top2, alpha=0.6667).type_as(
+            masked_gates_top2
+        )
 
         multiplier_top2 = PhimoeMultiplier.apply(
             scores,
@@ -498,7 +625,10 @@ class PhimoeTopKRouter(nn.Linear):
             )
         router_logits = super().forward(hidden_states)
         routing_weights, selected_experts = sparsemixer(
-            router_logits, jitter_eps=self.router_jitter_noise, training=self.training, top_k=self.top_k
+            router_logits,
+            jitter_eps=self.router_jitter_noise,
+            training=self.training,
+            top_k=self.top_k,
         )
         return router_logits, routing_weights, selected_experts
 
@@ -535,7 +665,9 @@ class PhimoeSparseMoeBlock(nn.Module):
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, hidden_dim)
         _, routing_weights, selected_experts = self.router(hidden_states)
-        final_hidden_states = self.experts(hidden_states, selected_experts, routing_weights)
+        final_hidden_states = self.experts(
+            hidden_states, selected_experts, routing_weights
+        )
         return final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
 
 
@@ -549,7 +681,9 @@ class PhimoeDecoderLayer(GradientCheckpointingLayer):
         self.mlp = PhimoeSparseMoeBlock(config)
 
         # Phimoe uses nn.LayerNorm
-        self.input_layernorm = nn.LayerNorm(config.hidden_size, eps=config.rms_norm_eps, elementwise_affine=True)
+        self.input_layernorm = nn.LayerNorm(
+            config.hidden_size, eps=config.rms_norm_eps, elementwise_affine=True
+        )
         self.post_attention_layernorm = nn.LayerNorm(
             config.hidden_size, eps=config.rms_norm_eps, elementwise_affine=True
         )
@@ -618,11 +752,18 @@ class PhimoeModel(PhimoePreTrainedModel):
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
-        self.layers = nn.ModuleList(
-            [PhimoeDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+        self.embed_tokens = nn.Embedding(
+            config.vocab_size, config.hidden_size, self.padding_idx
         )
-        self.norm = nn.LayerNorm(config.hidden_size, eps=config.rms_norm_eps, elementwise_affine=True)
+        self.layers = nn.ModuleList(
+            [
+                PhimoeDecoderLayer(config, layer_idx)
+                for layer_idx in range(config.num_hidden_layers)
+            ]
+        )
+        self.norm = nn.LayerNorm(
+            config.hidden_size, eps=config.rms_norm_eps, elementwise_affine=True
+        )
         self.rotary_emb = PhimoeRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
 
@@ -643,7 +784,9 @@ class PhimoeModel(PhimoePreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+            raise ValueError(
+                "You must specify exactly one of input_ids or inputs_embeds"
+            )
 
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
@@ -652,11 +795,20 @@ class PhimoeModel(PhimoePreTrainedModel):
             inputs_embeds = self.embed_tokens(input_ids)
 
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            past_seen_tokens = (
+                past_key_values.get_seq_length() if past_key_values is not None else 0
+            )
+            position_ids = (
+                torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)
+                + past_seen_tokens
+            )
             position_ids = position_ids.unsqueeze(0)
 
-        mask_function = create_causal_mask if self.config.sliding_window is None else create_sliding_window_causal_mask
+        mask_function = (
+            create_causal_mask
+            if self.config.sliding_window is None
+            else create_sliding_window_causal_mask
+        )
         causal_mask = mask_function(
             config=self.config,
             inputs_embeds=inputs_embeds,
@@ -721,7 +873,9 @@ def load_balancing_loss_func(
 
     if isinstance(gate_logits, tuple):
         compute_device = gate_logits[0].device
-        concatenated_gate_logits = torch.cat([layer_gate.to(compute_device) for layer_gate in gate_logits], dim=0)
+        concatenated_gate_logits = torch.cat(
+            [layer_gate.to(compute_device) for layer_gate in gate_logits], dim=0
+        )
 
     routing_weights = torch.nn.functional.softmax(concatenated_gate_logits, dim=-1)
 
@@ -737,20 +891,24 @@ def load_balancing_loss_func(
         router_prob_per_expert = torch.mean(routing_weights, dim=0)
     else:
         batch_size, sequence_length = attention_mask.shape
-        num_hidden_layers = concatenated_gate_logits.shape[0] // (batch_size * sequence_length)
+        num_hidden_layers = concatenated_gate_logits.shape[0] // (
+            batch_size * sequence_length
+        )
 
         # Compute the mask that masks all padding tokens as 0 with the same shape of expert_mask
         expert_attention_mask = (
             attention_mask[None, :, :, None, None]
-            .expand((num_hidden_layers, batch_size, sequence_length, top_k, num_experts))
+            .expand(
+                (num_hidden_layers, batch_size, sequence_length, top_k, num_experts)
+            )
             .reshape(-1, top_k, num_experts)
             .to(compute_device)
         )
 
         # Compute the percentage of tokens routed to each experts
-        tokens_per_expert = torch.sum(expert_mask.float() * expert_attention_mask, dim=0) / torch.sum(
-            expert_attention_mask, dim=0
-        )
+        tokens_per_expert = torch.sum(
+            expert_mask.float() * expert_attention_mask, dim=0
+        ) / torch.sum(expert_attention_mask, dim=0)
 
         # Compute the mask that masks all padding tokens as 0 with the same shape of tokens_per_expert
         router_per_expert_attention_mask = (
@@ -761,9 +919,9 @@ def load_balancing_loss_func(
         )
 
         # Compute the average probability of routing to these experts
-        router_prob_per_expert = torch.sum(routing_weights * router_per_expert_attention_mask, dim=0) / torch.sum(
-            router_per_expert_attention_mask, dim=0
-        )
+        router_prob_per_expert = torch.sum(
+            routing_weights * router_per_expert_attention_mask, dim=0
+        ) / torch.sum(router_per_expert_attention_mask, dim=0)
 
     overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
     return overall_loss * num_experts
@@ -779,7 +937,9 @@ class PhimoeForCausalLM(PhimoePreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = PhimoeModel(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=self.config.lm_head_bias)
+        self.lm_head = nn.Linear(
+            config.hidden_size, config.vocab_size, bias=self.config.lm_head_bias
+        )
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
@@ -826,7 +986,9 @@ class PhimoeForCausalLM(PhimoePreTrainedModel, GenerationMixin):
         ```"""
 
         output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
+            output_router_logits
+            if output_router_logits is not None
+            else self.config.output_router_logits
         )
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
@@ -843,7 +1005,11 @@ class PhimoeForCausalLM(PhimoePreTrainedModel, GenerationMixin):
 
         hidden_states = outputs.last_hidden_state
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        slice_indices = (
+            slice(-logits_to_keep, None)
+            if isinstance(logits_to_keep, int)
+            else logits_to_keep
+        )
         logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         loss = None
@@ -859,7 +1025,9 @@ class PhimoeForCausalLM(PhimoePreTrainedModel, GenerationMixin):
                 attention_mask,
             )
             if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+                loss += self.router_aux_loss_coef * aux_loss.to(
+                    loss.device
+                )  # make sure to reside in the same device
 
         return MoeCausalLMOutputWithPast(
             loss=loss,
@@ -910,7 +1078,15 @@ class PhimoeForCausalLM(PhimoePreTrainedModel, GenerationMixin):
         return model_inputs
 
 
-class PhimoeForSequenceClassification(GenericForSequenceClassification, PhimoePreTrainedModel): ...
+class PhimoeForSequenceClassification(
+    GenericForSequenceClassification, PhimoePreTrainedModel
+):
+    ...
 
 
-__all__ = ["PhimoePreTrainedModel", "PhimoeModel", "PhimoeForCausalLM", "PhimoeForSequenceClassification"]
+__all__ = [
+    "PhimoePreTrainedModel",
+    "PhimoeModel",
+    "PhimoeForCausalLM",
+    "PhimoeForSequenceClassification",
+]
